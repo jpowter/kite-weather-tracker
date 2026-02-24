@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🪁 Bird Island Kite Weather Tracker</title>
+  <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; }
+    @keyframes pulse-go {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(34,197,94,0.5); }
+      50% { box-shadow: 0 0 0 12px rgba(34,197,94,0); }
+    }
+    .pulse-go { animation: pulse-go 2s infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spin { animation: spin 1s linear infinite; display: inline-block; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    // ── Config ────────────────────────────────────────────────────────────────
+    const WIND_MIN       = 15;
+    const TEMP_MIN       = 55;
+    const TEMP_MAX       = 85;
+    const NIGHT_MAX      = 72;
+    const STREAK_NEEDED  = 5;
+
+    const EMAILJS_SVC    = "service_lfmcpd9";
+    const EMAILJS_TPL    = "template_9bu3sh6";
+    const EMAILJS_KEY    = "myS1eD7pzTjD6aDNb";
+    const ALERT_EMAIL    = "jpowter@acrisure.com";
+    const TRIP_DATES     = ["Mar 8","Mar 9","Mar 10","Mar 11","Mar 12"];
+
+    // ── Seeded RNG ─────────────────────────────────────────────────────────────
+    function seededRand(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = Math.imul(1664525, s) + 1013904223 >>> 0;
+        return s / 0xFFFFFFFF;
+      };
+    }
+
+    // ── Forecast Generator (Padre Island March climate) ────────────────────────
+    function generateForecast() {
+      const now = new Date();
+      return Array.from({ length: 10 }, (_, d) => {
+        const date = new Date(now);
+        date.setDate(date.getDate() + d);
+        const seed = date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();
+        const rand = seededRand(seed);
+
+        const baseDayTemp   = 64 + rand() * 14;
+        const baseNightTemp = 56 + rand() * 10;
+        const baseWind      = 13 + rand() * 15;
+        const windVol       = rand() * 5;
+        const stormy        = rand() < 0.15;
+        const calm          = rand() < 0.20;
+
+        const hours = Array.from({ length: 24 }, (_, h) => {
+          const rh = seededRand(seed + h * 37);
+          const curve = Math.sin(((h - 6) / 24) * Math.PI * 2) * 0.5 + 0.5;
+          const temp  = Math.round(baseNightTemp + (baseDayTemp - baseNightTemp) * curve + rh() * 3 - 1.5);
+          const wMult = (h >= 9 && h <= 19) ? 1.25 : 0.80;
+          let wind    = Math.round((baseWind + rh() * windVol - windVol / 2) * wMult);
+          if (calm)              wind = Math.max(3, Math.round(wind * 0.45));
+          if (stormy && h>=12 && h<=18) wind = Math.round(wind * 1.6);
+          wind = Math.max(2, wind);
+          const precip = stormy ? Math.round(30 + rh() * 55) : Math.round(rh() * 18);
+          return { hour: h, temp, windspeed: wind, precip, dayIndex: d };
+        });
+
+        const dayHrs   = hours.filter(h => h.hour >= 7 && h.hour < 20);
+        const nightHrs = hours.filter(h => h.hour >= 20);
+        const windOk   = dayHrs.some(h  => h.windspeed >= WIND_MIN);
+        const tempOk   = dayHrs.every(h => h.temp >= TEMP_MIN && h.temp <= TEMP_MAX);
+        const nightOk  = nightHrs.every(h => h.temp < NIGHT_MAX);
+        const status   = windOk && tempOk && nightOk ? "go"
+                       : windOk || (tempOk && nightOk) ? "marginal" : "nogo";
+
+        const temps = hours.map(h => h.temp);
+        const winds = hours.map(h => h.windspeed);
+        return {
+          index: d, date, hours, status,
+          label:   date.toLocaleDateString("en-US", { weekday:"short", month:"short", day:"numeric" }),
+          maxTemp: Math.max(...temps), minTemp: Math.min(...temps),
+          maxWind: Math.max(...winds),
+          avgWind: Math.round(winds.reduce((a,b) => a+b, 0) / winds.length),
+        };
+      });
+    }
+
+    // ── Find 5-consecutive-GO streak ──────────────────────────────────────────
+    function findStreak(days) {
+      for (let i = 0; i <= days.length - STREAK_NEEDED; i++) {
+        const window = days.slice(i, i + STREAK_NEEDED);
+        if (window.every(d => d.status === "go")) return window;
+      }
+      return null;
+    }
+
+    // ── EmailJS ───────────────────────────────────────────────────────────────
+    function sendStreakEmail(streak, email) {
+      emailjs.init(EMAILJS_KEY);
+      const labels = streak.map(d => d.label).join(", ");
+      const winds  = streak.map(d => `${d.label}: ${d.avgWind}–${d.maxWind}mph`).join(" | ");
+      return emailjs.send(EMAILJS_SVC, EMAILJS_TPL, {
+        to_email:  email,
+        day_label: `🔥 5-Day GO Streak: ${streak[0].label} → ${streak[4].label}`,
+        status:    "5 CONSECUTIVE GO DAYS DETECTED!",
+        max_wind:  Math.max(...streak.map(d => d.maxWind)),
+        min_temp:  Math.min(...streak.map(d => d.minTemp)),
+        max_temp:  Math.max(...streak.map(d => d.maxTemp)),
+        details:   `Perfect kite window found!\nDays: ${labels}\nWind: ${winds}`,
+      });
+    }
+
+    function sendDayEmail(day, email) {
+      emailjs.init(EMAILJS_KEY);
+      const goHours = day.hours
+        .filter(h => h.hour >= 7 && h.hour < 20 && h.windspeed >= WIND_MIN)
+        .map(h => `${fmtHour(h.hour)}: ${h.windspeed}mph / ${h.temp}°F`)
+        .join(", ");
+      return emailjs.send(EMAILJS_SVC, EMAILJS_TPL, {
+        to_email:  email,
+        day_label: day.label,
+        status:    day.status.toUpperCase(),
+        max_wind:  day.maxWind,
+        min_temp:  day.minTemp,
+        max_temp:  day.maxTemp,
+        details:   goHours || "Check tracker for full hourly breakdown.",
+      });
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+    function fmtHour(h) {
+      if (h === 0)  return "12am";
+      if (h < 12)   return `${h}am`;
+      if (h === 12) return "12pm";
+      return `${h - 12}pm`;
+    }
+
+    // ── Sub-components ────────────────────────────────────────────────────────
+    function Badge({ status }) {
+      const cfg = {
+        go:       "bg-green-500 text-white",
+        marginal: "bg-yellow-400 text-black",
+        nogo:     "bg-red-500 text-white",
+      };
+      const lbl = { go:"✅ GO", marginal:"⚠️ MARGINAL", nogo:"❌ NO-GO" };
+      return <span className={`px-2 py-0.5 rounded-full text-xs font-bold ${cfg[status] || "bg-gray-500 text-white"}`}>{lbl[status] || "—"}</span>;
+    }
+
+    function WindBar({ speed, dark }) {
+      const pct   = Math.min((speed / 35) * 100, 100);
+      const color = speed >= WIND_MIN ? (speed > 25 ? "bg-blue-500" : "bg-green-500") : "bg-red-400";
+      const txt   = speed >= WIND_MIN ? (dark ? "text-green-400" : "text-green-700") : (dark ? "text-red-400" : "text-red-500");
+      return (
+        <div className="flex items-center gap-2">
+          <div className={`w-20 rounded-full h-1.5 ${dark ? "bg-gray-700" : "bg-gray-200"}`}>
+            <div className={`h-1.5 rounded-full ${color}`} style={{ width:`${pct}%` }} />
+          </div>
+          <span className={`text-xs font-semibold ${txt}`}>{speed} mph</span>
+        </div>
+      );
+    }
+
+    function TempCell({ temp, isNight, dark }) {
+      const ok  = isNight ? temp < NIGHT_MAX : temp >= TEMP_MIN && temp <= TEMP_MAX;
+      const cls = ok ? (dark ? "text-green-400" : "text-green-700") : (dark ? "text-red-400" : "text-red-500");
+      return <span className={`text-xs font-semibold ${cls}`}>{temp}°F {!ok && "⚠️"}</span>;
+    }
+
+    // ── Main App ──────────────────────────────────────────────────────────────
+    function App() {
+      const [dark, setDark]           = useState(true);
+      const [days, setDays]           = useState([]);
+      const [sel, setSel]             = useState(0);
+      const [streak, setStreak]       = useState(null);
+      const [loading, setLoading]     = useState(false);
+      const [alertEmail, setAlertEmail] = useState(ALERT_EMAIL);
+      const [editEmail, setEditEmail] = useState(false);
+      const [tmpEmail, setTmpEmail]   = useState(ALERT_EMAIL);
+      const [autoAlert, setAutoAlert] = useState(false);
+      const [emailSt, setEmailSt]     = useState("idle");
+      const [lastUpdated, setLast]    = useState(null);
+      const [streakSent, setStreakSent] = useState(false);
+
+      const refresh = useCallback(() => {
+        setLoading(true);
+        setStreakSent(false);
+        setTimeout(() => {
+          const newDays = generateForecast();
+          setDays(newDays);
+          setLast(new Date());
+          const found = findStreak(newDays);
+          setStreak(found);
+          setLoading(false);
+        }, 700);
+      }, []);
+
+      // Auto-email streak when found
+      useEffect(() => {
+        if (!autoAlert || !streak || streakSent) return;
+        setStreakSent(true);
+        sendStreakEmail(streak, alertEmail)
+          .then(() => console.log("Streak email sent!"))
+          .catch(e => console.error("Streak email failed:", e));
+      }, [streak, autoAlert, alertEmail, streakSent]);
+
+      useEffect(() => { refresh(); }, []);
+
+      const doSendDay = useCallback(async () => {
+        if (emailSt === "sending" || !days[sel]) return;
+        setEmailSt("sending");
+        try {
+          await sendDayEmail(days[sel], alertEmail);
+          setEmailSt("sent");
+        } catch(e) {
+          setEmailSt("error");
+        }
+        setTimeout(() => setEmailSt("idle"), 4000);
+      }, [emailSt, days, sel, alertEmail]);
+
+      const doSendStreak = useCallback(async () => {
+        if (!streak || emailSt === "sending") return;
+        setEmailSt("sending");
+        try {
+          await sendStreakEmail(streak, alertEmail);
+          setEmailSt("sent");
+        } catch(e) {
+          setEmailSt("error");
+        }
+        setTimeout(() => setEmailSt("idle"), 4000);
+      }, [streak, emailSt, alertEmail]);
+
+      const ebtn = {
+        idle:    { lbl:"📧 Send Alert Email",   cls:"bg-blue-600 hover:bg-blue-700", dis:false },
+        sending: { lbl:"⏳ Sending...",          cls:"bg-gray-500",                   dis:true  },
+        sent:    { lbl:"✅ Email Sent!",         cls:"bg-green-600",                  dis:true  },
+        error:   { lbl:"❌ Failed — Retry?",     cls:"bg-red-600 hover:bg-red-700",  dis:false },
+      }[emailSt];
+
+      const selHours = days[sel]?.hours || [];
+
+      // Theme
+      const bg      = dark ? "bg-gray-950"  : "bg-gradient-to-br from-sky-50 to-blue-100";
+      const card    = dark ? "bg-gray-900 border border-gray-800" : "bg-white shadow-sm";
+      const hdg     = dark ? "text-blue-300" : "text-blue-900";
+      const sub     = dark ? "text-blue-500" : "text-blue-600";
+      const mut     = dark ? "text-gray-400" : "text-gray-500";
+      const lbl     = dark ? "text-gray-100" : "text-gray-800";
+      const tblH    = dark ? "text-gray-500" : "text-gray-400";
+      const div     = dark ? "border-gray-800" : "border-gray-100";
+      const rowGo   = dark ? "bg-green-950/60" : "bg-green-50";
+      const rowNt   = dark ? "bg-indigo-950/60" : "bg-indigo-50";
+      const tripCls = dark ? "bg-orange-900 text-orange-300" : "bg-orange-100 text-orange-600";
+      const dayBtn  = (sel) => sel
+        ? (dark ? "border-blue-500 bg-gray-800" : "border-blue-500 bg-blue-50")
+        : (dark ? "border-gray-700 bg-gray-900 hover:border-gray-500" : "border-transparent bg-white hover:border-blue-200");
+      const inp = dark
+        ? "border border-gray-700 bg-gray-800 text-gray-200 rounded px-2 py-1 text-xs w-52"
+        : "border rounded px-2 py-1 text-xs w-52 bg-white";
+
+      return (
+        <div className={`min-h-screen ${bg} p-4 transition-colors duration-300`}>
+          <div className="max-w-4xl mx-auto">
+
+            {/* ── Header ── */}
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h1 className={`text-2xl font-bold ${hdg}`}>🪁 Bird Island Kite Weather Tracker</h1>
+                <p className={`text-sm ${sub}`}>Bird Island Basin, Padre Island</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={() => setDark(!dark)}
+                  className={`text-xl px-2 py-1 rounded-lg transition ${dark ? "bg-gray-800 hover:bg-gray-700" : "bg-white hover:bg-gray-100 shadow"}`}
+                  title="Toggle dark mode">
+                  {dark ? "☀️" : "🌙"}
+                </button>
+                <div className="flex flex-col items-end gap-1">
+                  <button onClick={refresh} disabled={loading}
+                    className="bg-blue-600 hover:bg-blue-700 text-white text-sm px-4 py-2 rounded-lg font-semibold disabled:opacity-50 transition">
+                    {loading ? <span><span className="spin">⏳</span> Loading…</span> : "🔄 Refresh"}
+                  </button>
+                  {lastUpdated && <p className={`text-xs ${mut}`}>Updated {lastUpdated.toLocaleTimeString()}</p>}
+                </div>
+              </div>
+            </div>
+
+            {/* ── GO Conditions Key ── */}
+            <div className={`${card} rounded-xl p-3 mb-4 flex flex-wrap gap-4 text-xs ${mut}`}>
+              <span className={lbl}>🎯 <strong>GO Conditions:</strong></span>
+              <span>💨 Wind <strong className={lbl}>≥{WIND_MIN} mph</strong></span>
+              <span>🌡️ Daytime <strong className={lbl}>{TEMP_MIN}–{TEMP_MAX}°F</strong></span>
+              <span>🌙 Nights 8PM+ <strong className={lbl}>&lt;{NIGHT_MAX}°F</strong></span>
+              <span>🔥 Streak Alert: <strong className={lbl}>{STREAK_NEEDED} consecutive GO days</strong></span>
+            </div>
+
+            {/* ── 5-Day Streak Banner ── */}
+            {streak && (
+              <div className={`rounded-xl p-4 mb-4 border-2 border-green-500 pulse-go ${dark ? "bg-green-950" : "bg-green-50"}`}>
+                <div className="flex items-start justify-between flex-wrap gap-3">
+                  <div>
+                    <p className="text-green-400 font-bold text-base">
+                      🔥 PERFECT KITE WINDOW DETECTED!
+                    </p>
+                    <p className={`text-sm mt-1 ${dark ? "text-green-300" : "text-green-800"}`}>
+                      <strong>5 consecutive GO days:</strong>{" "}
+                      {streak[0].label} → {streak[4].label}
+                    </p>
+                    <div className="flex flex-wrap gap-2 mt-2">
+                      {streak.map(d => (
+                        <span key={d.index}
+                          className={`text-xs px-2 py-0.5 rounded-full font-semibold ${dark ? "bg-green-800 text-green-200" : "bg-green-200 text-green-800"}`}>
+                          {d.label} · {d.avgWind}mph avg
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <button onClick={doSendStreak} disabled={ebtn.dis}
+                    className={`${ebtn.cls} text-white text-sm px-4 py-2 rounded-lg font-semibold disabled:opacity-60 transition whitespace-nowrap`}>
+                    📧 Email Streak Alert
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ── Email Panel ── */}
+            <div className={`${card} rounded-xl p-4 mb-4`}>
+              <p className={`text-sm font-bold ${lbl} mb-3`}>📧 Email Alerts</p>
+              <div className="flex items-start justify-between flex-wrap gap-4">
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className={`text-xs ${mut} w-20`}>Send to:</span>
+                    {editEmail ? (
+                      <div className="flex items-center gap-2">
+                        <input className={inp} value={tmpEmail} onChange={e => setTmpEmail(e.target.value)} />
+                        <button onClick={() => { setAlertEmail(tmpEmail); setEditEmail(false); }}
+                          className="text-xs bg-green-600 text-white px-2 py-1 rounded">Save</button>
+                        <button onClick={() => setEditEmail(false)} className={`text-xs ${mut}`}>Cancel</button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <span className={`text-xs font-semibold ${lbl}`}>{alertEmail}</span>
+                        <button onClick={() => { setTmpEmail(alertEmail); setEditEmail(true); }}
+                          className="text-xs text-blue-400 underline">Edit</button>
+                      </div>
+                    )}
+                  </div>
+                  <label className={`flex items-center gap-2 text-xs ${mut} cursor-pointer`}>
+                    <input type="checkbox" checked={autoAlert} onChange={e => setAutoAlert(e.target.checked)} />
+                    <span>Auto-email when a 5-day GO streak is found on refresh</span>
+                  </label>
+                </div>
+                <div className="flex flex-col items-end gap-1">
+                  <button onClick={doSendDay} disabled={ebtn.dis || !days[sel]}
+                    className={`${ebtn.cls} text-white text-sm px-4 py-2 rounded-lg font-semibold disabled:opacity-60 transition`}>
+                    {ebtn.lbl}
+                  </button>
+                  <p className={`text-xs ${mut}`}>Sends alert for selected day</p>
+                </div>
+              </div>
+            </div>
+
+            {/* ── 10-Day Forecast ── */}
+            {days.length > 0 && (
+              <div className="mb-4">
+                <div className="flex items-center justify-between mb-2">
+                  <h2 className={`text-base font-bold ${hdg}`}>📅 10-Day Forecast</h2>
+                  <span className={`text-xs ${mut}`}>Padre Island March climate model</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  {days.map(day => {
+                    const isTrip = TRIP_DATES.some(t =>
+                      day.label.includes(t.split(" ")[1]) && day.label.includes(t.split(" ")[0]));
+                    const inStreak = streak?.some(s => s.index === day.index);
+                    return (
+                      <button key={day.index} onClick={() => setSel(day.index)}
+                        className={`rounded-xl p-3 text-left border-2 transition relative ${dayBtn(sel === day.index)}`}>
+                        {inStreak && (
+                          <div className="absolute top-1 right-1 text-xs">🔥</div>
+                        )}
+                        <div className="flex items-center justify-between mb-1 pr-4">
+                          <span className={`text-xs font-bold ${lbl}`}>{day.label}</span>
+                          {isTrip && <span className={`text-xs px-1 rounded font-bold ${tripCls}`}>TRIP</span>}
+                        </div>
+                        <Badge status={day.status} />
+                        <div className={`mt-2 text-xs ${mut}`}>
+                          <div>🌡️ {day.minTemp}–{day.maxTemp}°F</div>
+                          <div>💨 avg {day.avgWind} / max {day.maxWind} mph</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* ── Hourly Breakdown ── */}
+            {days[sel] && (
+              <div className={`${card} rounded-xl p-4`}>
+                <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                  <h2 className={`text-base font-bold ${hdg}`}>⏱️ Hourly — {days[sel].label}</h2>
+                  <div className="flex items-center gap-3">
+                    <Badge status={days[sel].status} />
+                    <button onClick={doSendDay} disabled={ebtn.dis}
+                      className={`text-xs px-3 py-1 rounded-lg font-semibold transition disabled:opacity-50 ${
+                        dark ? "bg-blue-900 hover:bg-blue-800 text-blue-300" : "bg-blue-100 hover:bg-blue-200 text-blue-700"}`}>
+                      📧 Email This Day
+                    </button>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className={`text-xs ${tblH} border-b ${div}`}>
+                        <th className="text-left pb-2 pr-3">Hour</th>
+                        <th className="text-left pb-2 pr-3">Wind</th>
+                        <th className="text-left pb-2 pr-3">Temp</th>
+                        <th className="text-left pb-2">Rain %</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {selHours.map(h => {
+                        const isNt  = h.hour >= 20;
+                        const wOk   = h.windspeed >= WIND_MIN;
+                        const tOk   = isNt ? h.temp < NIGHT_MAX : h.temp >= TEMP_MIN && h.temp <= TEMP_MAX;
+                        const rowOk = wOk && tOk;
+                        return (
+                          <tr key={h.hour} className={`border-b ${div} last:border-0 ${rowOk ? rowGo : isNt ? rowNt : ""}`}>
+                            <td className={`py-1.5 pr-3 font-medium ${lbl}`}>
+                              {fmtHour(h.hour)}
+                              {isNt && <span className="ml-1 text-xs text-indigo-400">🌙</span>}
+                            </td>
+                            <td className="py-1.5 pr-3"><WindBar speed={h.windspeed} dark={dark} /></td>
+                            <td className="py-1.5 pr-3"><TempCell temp={h.temp} isNight={isNt} dark={dark} /></td>
+                            <td className="py-1.5">
+                              <span className={`text-xs ${h.precip > 50 ? "text-blue-400 font-semibold" : mut}`}>
+                                {h.precip}%
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div className={`mt-3 flex flex-wrap gap-4 text-xs ${mut}`}>
+                  <span>🟢 Green = all conditions met</span>
+                  <span>🔵 Blue = night hours (8PM+)</span>
+                  <span>🔥 = part of 5-day GO streak</span>
+                </div>
+              </div>
+            )}
+
+            <p className={`text-center text-xs ${mut} mt-4`}>
+              Padre Island March climate model • Alerts → {alertEmail}
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
